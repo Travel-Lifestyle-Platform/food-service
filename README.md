@@ -69,7 +69,7 @@ Every call needs an Authentik access token (validated here too); the caller's `i
 | `PUT /shopping/items/{id}/price` `{category?, amount?}` | another category, the person's own price, or both empty = back to the name match |
 | `GET /actuator/health/{liveness,readiness}` | probes, no token |
 
-Events (ADR-023): publishes `shopping.purchase.recorded.v1` (exchange `shopping`, through the outbox) on every tick; consumes `finance.receipt.confirmed.v1` (queue `food.receipt-confirmed`: matched lines become the person's prices) and `identity.deleted.v1` (`food.identity-deleted`: all data of that person).
+Events (ADR-023): publishes `shopping.purchase.recorded.v1` (exchange `shopping`, through the outbox) on every tick and `shopping.nudge.ready.v1` at 07:30 ("Time to buy: …" from the person's rhythm, once a day); consumes `finance.receipt.confirmed.v1` (queue `food.receipt-confirmed`: matched lines become the person's prices) and `identity.deleted.v1` (`food.identity-deleted`: all data of that person).
 
 Reached through `api-gateway` (`/api/food/**`). Owns the `food` database: schemas `shopping` and `kitchen` (Flyway, `src/main/resources/db/migration`).
 
@@ -87,4 +87,4 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) tests, builds, scans
 
 ## 12. Known repository-specific standards and deviations
 
-Kotlin instead of Java (ADR-002 learning exception). Not yet: household sharing, nudges (`nudge.ready`), recipe import.
+Kotlin instead of Java (ADR-002 learning exception). Not yet: household sharing, recipe import.

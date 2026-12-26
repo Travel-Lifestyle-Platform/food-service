@@ -105,6 +105,10 @@ class Products(private val db: JdbcClient) {
 		db.sql("DELETE FROM shopping.product WHERE identity_id = ?").param(identityId).update()
 	}
 
+	fun deleteNudges(identityId: UUID) {
+		db.sql("DELETE FROM shopping.nudge_sent WHERE identity_id = ?").param(identityId).update()
+	}
+
 	private fun change(sql: String, vararg params: Any) {
 		if (db.sql(sql).params(*params).update() == 0) throw NotFound()
 	}

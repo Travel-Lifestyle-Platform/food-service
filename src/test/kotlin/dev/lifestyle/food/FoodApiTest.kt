@@ -100,6 +100,9 @@ class FoodApiTest {
 	@Autowired
 	lateinit var rabbit: RabbitTemplate
 
+	@Autowired
+	lateinit var nudges: dev.lifestyle.food.shopping.ShoppingNudges
+
 	private fun <T> await(check: () -> T?): T {
 		val until = Instant.now().plusSeconds(10)
 		while (Instant.now().isBefore(until)) {
@@ -247,6 +250,20 @@ class FoodApiTest {
 		p.json(post("/shopping/items"), """{"name":"${"x".repeat(101)}"}""").andExpect(status().isBadRequest)
 		p.json(post("/kitchen/recipes"), """{"name":"Empty","ingredients":[]}""").andExpect(status().isBadRequest)
 			.andExpect(jsonPath("$.error").value("A recipe has 1 to 50 ingredients."))
+	}
+
+	@Test
+	fun `the morning nudge names what is due, once a day`() {
+		val p = Person()
+		val eggs = p.add("Eggs")
+		p.call(post("/shopping/items/$eggs/remove"))
+		p.boughtDaysAgo(eggs, 21, 14, 7)
+		while (rabbit.receive(TestcontainersConfiguration.SEEN) != null) Unit
+		nudges.morning()
+		nudges.morning()
+		val mine = generateSequence { rabbit.receive(TestcontainersConfiguration.SEEN, 2000)?.let { String(it.body) } }
+			.filter { p.identityId.toString() in it && "nudge.ready" in it }.toList()
+		assertEquals(listOf("Time to buy: Eggs"), mine.map { JsonPath.read<String>(it, "$.data.text") })
 	}
 
 	@Test
