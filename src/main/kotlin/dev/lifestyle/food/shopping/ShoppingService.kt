@@ -115,6 +115,7 @@ class ShoppingService(
 	override fun deleteAll(identityId: UUID) {
 		products.deleteAll(identityId)
 		prices.deleteAll(identityId)
+		products.deleteNudges(identityId)
 	}
 
 	private fun validName(name: String) = require(name.trim().length in 1..100) { "A product name has 1 to 100 characters." }
