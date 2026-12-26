@@ -13,6 +13,6 @@ Constraints and hazards:
 - Public repository — never commit secrets, internal hostnames, IPs or home-lab versions.
 - Shopping and Food stay separable: own packages (`shopping`, `kitchen`) and Postgres schemas, no foreign keys across them; Food uses only `shopping.api` (`ArchitectureTest` enforces it).
 - Every query is scoped by `identity_id`, which comes only from identity-service `/me` (`People`), never from the request. A foreign id must look like a missing one (404).
-- `/internal/**` has no JWT: only identity-service calls it, with `X-Internal-Key` (constant-time compare; empty key = refuse all). Never route it through the gateway on purpose.
+- Events (ADR-023): publish only through `Outbox` (same transaction as the change); consumers stay idempotent. Queues are defined in platform-infrastructure. "Delete with data" arrives as `identity.deleted` — there is no `/internal` endpoint any more.
+- Prices are orientational (ADR-020): a person's own price (receipt or typed) wins over the kolkostruva.bg median; raw open data is never stored.
 - Rules are pure and unit-tested (`Rhythm`, `Fridge`); change thresholds only with the Human's approval (W-018).
-- No events or broker yet (E7 decision); prices come in R3 with Finance.

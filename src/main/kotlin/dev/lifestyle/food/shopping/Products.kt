@@ -20,20 +20,24 @@ class Products(private val db: JdbcClient) {
 		val note: String?,
 		val forRecipe: Boolean,
 		val snoozedUntil: Instant?,
+		val category: Int?,
 	)
+
+	/** A recorded purchase, as the event tells Finance about it. */
+	data class Bought(val purchaseId: UUID, val boughtAt: Instant, val name: String, val nameKey: String, val category: Int?)
 
 	data class Purchase(val productId: UUID, val boughtAt: Instant, val forRecipe: Boolean)
 
 	fun all(identityId: UUID): List<Row> = db.sql(
 		"""
-		SELECT product_id, name, name_key, on_list, note, for_recipe, snoozed_until
+		SELECT product_id, name, name_key, on_list, note, for_recipe, snoozed_until, category
 		FROM shopping.product WHERE identity_id = ? ORDER BY name_key
 		""",
 	).param(identityId).query { rs, _ ->
 		Row(
 			rs.getObject("product_id", UUID::class.java), rs.getString("name"), rs.getString("name_key"),
 			rs.getBoolean("on_list"), rs.getString("note"), rs.getBoolean("for_recipe"),
-			rs.getTimestamp("snoozed_until")?.toInstant(),
+			rs.getTimestamp("snoozed_until")?.toInstant(), rs.getObject("category") as Int?,
 		)
 	}.list()
 
@@ -63,16 +67,28 @@ class Products(private val db: JdbcClient) {
 
 	/** Records the purchase and takes the product off the list, in one transaction. */
 	@Transactional
-	fun bought(identityId: UUID, productId: UUID, at: Instant) {
-		val recorded = db.sql(
+	fun bought(identityId: UUID, productId: UUID, at: Instant): Bought {
+		val bought = db.sql(
 			"""
-			INSERT INTO shopping.purchase (product_id, identity_id, bought_at, for_recipe)
-			SELECT product_id, identity_id, ?, for_recipe FROM shopping.product WHERE product_id = ? AND identity_id = ?
+			WITH p AS (SELECT product_id, identity_id, for_recipe, name, name_key, category FROM shopping.product WHERE product_id = ? AND identity_id = ?),
+			ins AS (INSERT INTO shopping.purchase (product_id, identity_id, bought_at, for_recipe)
+				SELECT product_id, identity_id, ?, for_recipe FROM p RETURNING purchase_id, bought_at)
+			SELECT ins.purchase_id, ins.bought_at, p.name, p.name_key, p.category FROM ins, p
 			""",
-		).params(java.sql.Timestamp.from(at), productId, identityId).update()
-		if (recorded == 0) throw NotFound()
+		).params(productId, identityId, java.sql.Timestamp.from(at))
+			.query { rs, _ -> Bought(rs.getObject(1, UUID::class.java), rs.getTimestamp(2).toInstant(), rs.getString(3), rs.getString(4), rs.getObject(5) as Int?) }
+			.optional().orElseThrow { NotFound() }
 		db.sql("UPDATE shopping.product SET on_list = false, for_recipe = false, snoozed_until = NULL WHERE product_id = ?")
 			.param(productId).update()
+		return bought
+	}
+
+	fun find(identityId: UUID, productId: UUID): Row = all(identityId).firstOrNull { it.id == productId } ?: throw NotFound()
+
+	fun setCategory(identityId: UUID, productId: UUID, category: Int?) {
+		val changed = db.sql("UPDATE shopping.product SET category = ? WHERE product_id = ? AND identity_id = ?")
+			.params(listOf(category, productId, identityId)).update()
+		if (changed == 0) throw NotFound()
 	}
 
 	fun remove(identityId: UUID, productId: UUID) = change(

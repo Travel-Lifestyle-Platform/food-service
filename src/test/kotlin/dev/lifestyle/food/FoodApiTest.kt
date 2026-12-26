@@ -19,6 +19,9 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import org.springframework.amqp.core.MessageBuilder
+import org.springframework.amqp.core.MessageProperties
+import org.springframework.amqp.rabbit.core.RabbitTemplate
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
@@ -32,12 +35,13 @@ import org.springframework.test.web.servlet.ResultActions
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 
 /** Real RS256 tokens and a real database; identity-service is a stand-in that answers /me like the real one. */
-@SpringBootTest(properties = ["identity.cache=PT0S", "food.internal-key=test-key"])
+@SpringBootTest(properties = ["identity.cache=PT0S", "food.outbox-delay=PT0.2S"])
 @AutoConfigureMockMvc
 @Import(TestcontainersConfiguration::class)
 class FoodApiTest {
@@ -67,9 +71,13 @@ class FoodApiTest {
 				}
 				exchange.close()
 			}
+			// kolkostruva.bg stand-in: the same zip for every day.
+			val prices = PRICES_ZIP
+			server.createContext("/prices/") { it.sendResponseHeaders(200, prices.size.toLong()); it.responseBody.write(prices); it.close() }
 			server.start()
 			val base = "http://127.0.0.1:${server.address.port}"
 			registry.add("identity.url") { base }
+			registry.add("food.prices-url") { "$base/prices/{date}.zip" }
 			registry.add("spring.security.oauth2.resourceserver.jwt.jwk-set-uri") { "$base/jwks" }
 			registry.add("spring.security.oauth2.resourceserver.jwt.issuer-uri") { ISSUER }
 			registry.add("spring.security.oauth2.resourceserver.jwt.audiences") { AUDIENCE }
@@ -88,6 +96,25 @@ class FoodApiTest {
 
 	@Autowired
 	lateinit var db: JdbcClient
+
+	@Autowired
+	lateinit var rabbit: RabbitTemplate
+
+	private fun <T> await(check: () -> T?): T {
+		val until = Instant.now().plusSeconds(10)
+		while (Instant.now().isBefore(until)) {
+			check()?.takeIf { it != false }?.let { return it }
+			Thread.sleep(100)
+		}
+		throw AssertionError("timed out")
+	}
+
+	private fun event(exchange: String, key: String, identityId: UUID, data: String) = rabbit.send(
+		exchange, key,
+		MessageBuilder.withBody(
+			"""{"eventId":"${UUID.randomUUID()}","type":"x","version":1,"identityId":"$identityId","data":$data}""".toByteArray(),
+		).setContentType(MessageProperties.CONTENT_TYPE_JSON).build(),
+	)
 
 	private inner class Person(val subject: String = UUID.randomUUID().toString()) {
 		val identityId: UUID = UUID.nameUUIDFromBytes(subject.toByteArray())
@@ -223,19 +250,56 @@ class FoodApiTest {
 	}
 
 	@Test
-	fun `delete with data needs the internal key and removes everything of that person only`() {
+	fun `identity deleted removes everything of that person only`() {
 		val gone = Person()
 		val stays = Person()
 		gone.add("Milk")
 		stays.add("Milk")
 		gone.json(post("/kitchen/recipes"), """{"name":"Toast","ingredients":[{"name":"Bread"}]}""")
+		db.sql("INSERT INTO shopping.price (identity_id, name_key, amount, source, at) VALUES (?, 'milk', 1, 'MINE', now())").param(gone.identityId).update()
 
-		mvc.perform(delete("/internal/identities/${gone.identityId}")).andExpect(status().isForbidden)
-		mvc.perform(delete("/internal/identities/${gone.identityId}").header("X-Internal-Key", "wrong")).andExpect(status().isForbidden)
-		mvc.perform(delete("/internal/identities/${gone.identityId}").header("X-Internal-Key", "test-key")).andExpect(status().isNoContent)
-
-		assertEquals(0, JsonPath.read<List<Any>>(gone.shopping(), "$.list").size)
+		event("identity", "identity.deleted.v1", gone.identityId, "{}")
+		await { db.sql("SELECT count(*) FROM shopping.product WHERE identity_id = ?").param(gone.identityId).query(Int::class.java).single() == 0 }
 		assertEquals(0, JsonPath.read<List<Any>>(gone.kitchen(), "$.recipes").size)
+		assertEquals(0, db.sql("SELECT count(*) FROM shopping.price WHERE identity_id = ?").param(gone.identityId).query(Int::class.java).single())
 		assertEquals(1, JsonPath.read<List<Any>>(stays.shopping(), "$.list").size)
+	}
+
+	@Test
+	fun `products get a generic price, the purchase tells Finance, and receipts teach the person's own price`() {
+		await { db.sql("SELECT count(*) FROM shopping.generic_price").query(Int::class.java).single() > 0 }
+		while (rabbit.receive(TestcontainersConfiguration.SEEN) != null) Unit
+		val p = Person()
+		val eggs = p.add("Яйца")
+		p.call(get("/shopping")).andExpect(jsonPath("$.list[0].price.amount").value(3.20)).andExpect(jsonPath("$.list[0].price.source").value("GENERIC"))
+
+		p.call(post("/shopping/items/$eggs/bought")).andExpect(status().isNoContent)
+		// Other tests' purchases may still be on their way: wait for this person's.
+		val sent = await { rabbit.receive(TestcontainersConfiguration.SEEN)?.let { String(it.body) }?.takeIf { p.identityId.toString() in it } }
+		assertEquals("purchase.recorded", JsonPath.read(sent, "$.type"))
+		assertEquals(p.identityId.toString(), JsonPath.read(sent, "$.identityId"))
+		assertEquals("яйца", JsonPath.read(sent, "$.data.productKey"))
+		assertEquals(3.20, JsonPath.read<Double>(sent, "$.data.estimate.amount"))
+
+		// "Not what I buy": the person picks another category or types a price; empty = back to the name match.
+		p.call(get("/shopping/items/$eggs/price")).andExpect(jsonPath("$.options[0].category").value(7))
+		p.json(put("/shopping/items/$eggs/price"), """{"amount":2.99}""").andExpect(status().isNoContent)
+		p.call(get("/shopping")).andExpect(jsonPath("$.known[0].price.amount").value(2.99)).andExpect(jsonPath("$.known[0].price.source").value("MINE"))
+		p.json(put("/shopping/items/$eggs/price"), """{"category":3}""").andExpect(status().isNoContent)
+		p.call(get("/shopping")).andExpect(jsonPath("$.known[0].price.amount").value(2.29))
+		Person().json(put("/shopping/items/$eggs/price"), """{"amount":1}""").andExpect(status().isNotFound)
+
+		// English names find the Bulgarian products, and a whole word beats the start of a brand ("milk" is not "Milka").
+		val milk = p.add("Milk")
+		p.call(get("/shopping/items/$milk/price")).andExpect(jsonPath("$.name").value("Milk"))
+			.andExpect(jsonPath("$.options[0].category").value(3)).andExpect(jsonPath("$.options[1].category").value(20))
+
+		// A confirmed receipt: its price wins; an older receipt arriving later does not overwrite it.
+		val now = Instant.now()
+		event("finance", "receipt.confirmed.v1", p.identityId, """{"purchasedAt":"$now","currency":"EUR","lines":[{"productKey":"яйца","amount":3.10}]}""")
+		await { p.shopping().contains("RECEIPT") }
+		event("finance", "receipt.confirmed.v1", p.identityId, """{"purchasedAt":"${now.minusSeconds(86400)}","currency":"EUR","lines":[{"productKey":"яйца","amount":9.99}]}""")
+		Thread.sleep(500)
+		p.call(get("/shopping")).andExpect(jsonPath("$.known[0].price.amount").value(3.10))
 	}
 }
