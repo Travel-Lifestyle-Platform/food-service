@@ -74,4 +74,14 @@ class RulesTest {
 		assertEquals(OUT, Fridge.level(10, 1, false, 2))
 		assertEquals(OUT, Fridge.level(10, 1, false, 5))
 	}
+
+	@Test
+	fun `kolkostruva day file becomes medians per category and a word index`() {
+		val s = dev.lifestyle.food.shopping.Kolkostruva.summarize(PRICES_ZIP.inputStream())
+		assertEquals(java.math.BigDecimal("3.20"), s.medians[7])
+		assertEquals(java.math.BigDecimal("2.29"), s.medians[3])
+		assertEquals(7, s.words["яйца"]?.first()?.first)
+		assertEquals(listOf(3, 20), s.words["мляко"]?.map { it.first }) // two milks before one chocolate, both offered
+		assert(s.samples.getValue(7).contains("яйца"))
+	}
 }

@@ -1,5 +1,6 @@
 package dev.lifestyle.food.shopping
 
+import dev.lifestyle.food.Outbox
 import dev.lifestyle.food.shopping.api.Shopping
 import dev.lifestyle.food.shopping.api.Stock
 import java.time.Clock
@@ -9,9 +10,15 @@ import java.time.LocalDate
 import java.time.temporal.ChronoUnit
 import java.util.UUID
 import org.springframework.stereotype.Service
+import org.springframework.transaction.annotation.Transactional
 
 @Service
-class ShoppingService(private val products: Products, private val clock: Clock) : Shopping {
+class ShoppingService(
+	private val products: Products,
+	private val prices: Prices,
+	private val outbox: Outbox,
+	private val clock: Clock,
+) : Shopping {
 
 	data class Item(
 		val id: UUID,
@@ -21,7 +28,11 @@ class ShoppingService(private val products: Products, private val clock: Clock) 
 		val rhythmDays: Int?,
 		val daysSince: Int?,
 		val reason: Rhythm.Reason?,
+		val price: Prices.Price?,
 	)
+
+	/** The price now, and the categories the name could be, for "this is not what I buy". */
+	data class PriceChoice(val name: String, val price: Prices.Price?, val options: List<Prices.Option>, val category: Int?)
 
 	/** The whole Shopping page in one answer: the list, what is due, and everything bought before. */
 	data class Page(val list: List<Item>, val suggested: List<Item>, val known: List<Item>)
@@ -31,13 +42,14 @@ class ShoppingService(private val products: Products, private val clock: Clock) 
 		val purchases = products.recentPurchases(identityId)
 		val shoppedToday = purchases.firstOrNull()?.let { day(it.boughtAt) == today() } ?: false
 		val byProduct = purchases.groupBy { it.productId }
+		val own = prices.own(identityId)
 		val items = products.all(identityId).map { row ->
 			val days = byProduct[row.id].orEmpty().map { day(it.boughtAt) }
 			val rhythm = Rhythm.days(days)
 			val since = days.maxOrNull()?.let { ChronoUnit.DAYS.between(it, today()).toInt() }
 			val snoozed = row.snoozedUntil?.isAfter(now) ?: false
 			val reason = if (row.onList || snoozed) null else Rhythm.reason(rhythm, since, shoppedToday)
-			Item(row.id, row.name, row.note, row.onList, rhythm, since, reason)
+			Item(row.id, row.name, row.note, row.onList, rhythm, since, reason, own[row.nameKey] ?: prices.generic(row.name, row.category))
 		}
 		val (list, rest) = items.partition { it.onList }
 		val (suggested, known) = rest.partition { it.reason != null }
@@ -50,7 +62,35 @@ class ShoppingService(private val products: Products, private val clock: Clock) 
 		return products.add(identityId, name, note?.trim()?.ifEmpty { null }, forRecipe = false)
 	}
 
-	fun bought(identityId: UUID, productId: UUID) = products.bought(identityId, productId, clock.instant())
+	/** The purchase and its event for Finance (an estimated expense) in one transaction (ADR-023). */
+	@Transactional
+	fun bought(identityId: UUID, productId: UUID) {
+		val b = products.bought(identityId, productId, clock.instant())
+		val price = prices.estimate(identityId, b.nameKey, b.name, b.category)
+		outbox.add(
+			"shopping", "purchase.recorded", 1, identityId,
+			mapOf(
+				"purchaseId" to b.purchaseId, "productName" to b.name, "productKey" to b.nameKey, "boughtAt" to b.boughtAt,
+				"estimate" to price?.let { mapOf("amount" to it.amount, "currency" to it.currency) },
+			),
+		)
+	}
+
+	fun priceChoice(identityId: UUID, productId: UUID): PriceChoice {
+		val row = products.find(identityId, productId)
+		return PriceChoice(row.name, prices.estimate(identityId, row.nameKey, row.name, row.category), prices.options(row.name), row.category)
+	}
+
+	/** Another category (generic price) or the person's own price; both null = back to the name match. */
+	@Transactional
+	fun setPrice(identityId: UUID, productId: UUID, category: Int?, amount: java.math.BigDecimal?) {
+		val row = products.find(identityId, productId)
+		require(amount == null || (amount.signum() >= 0 && amount.stripTrailingZeros().scale() <= 2 && amount < java.math.BigDecimal(100_000))) {
+			"A price is a positive number with up to two decimals."
+		}
+		products.setCategory(identityId, productId, category)
+		if (amount != null) prices.setOwn(identityId, row.nameKey, amount, Prices.Source.MINE, clock.instant()) else prices.clearOwn(identityId, row.nameKey)
+	}
 
 	fun remove(identityId: UUID, productId: UUID) = products.remove(identityId, productId)
 
@@ -71,7 +111,11 @@ class ShoppingService(private val products: Products, private val clock: Clock) 
 		names.forEach { validName(it); products.add(identityId, it, null, forRecipe) }
 	}
 
-	override fun deleteAll(identityId: UUID) = products.deleteAll(identityId)
+	@Transactional
+	override fun deleteAll(identityId: UUID) {
+		products.deleteAll(identityId)
+		prices.deleteAll(identityId)
+	}
 
 	private fun validName(name: String) = require(name.trim().length in 1..100) { "A product name has 1 to 100 characters." }
 
