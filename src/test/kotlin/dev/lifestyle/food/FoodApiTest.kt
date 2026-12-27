@@ -19,6 +19,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import org.springframework.amqp.core.MessageBuilder
 import org.springframework.amqp.core.MessageProperties
 import org.springframework.amqp.rabbit.core.RabbitTemplate
@@ -64,7 +65,8 @@ class FoodApiTest {
 				if (subject in BLOCKED) {
 					exchange.sendResponseHeaders(403, -1)
 				} else {
-					val body = """{"identityId":"${UUID.nameUUIDFromBytes(subject.toByteArray())}","status":"ACTIVE"}""".toByteArray()
+					val body = """{"identityId":"${UUID.nameUUIDFromBytes(subject.toByteArray())}","displayName":"P-${subject.take(4)}","status":"ACTIVE","email":"$subject@example.com"}"""
+						.toByteArray()
 					exchange.responseHeaders.add("Content-Type", "application/json")
 					exchange.sendResponseHeaders(200, body.size.toLong())
 					exchange.responseBody.write(body)
@@ -121,6 +123,7 @@ class FoodApiTest {
 
 	private inner class Person(val subject: String = UUID.randomUUID().toString()) {
 		val identityId: UUID = UUID.nameUUIDFromBytes(subject.toByteArray())
+		val email = "$subject@example.com"
 
 		fun call(request: MockHttpServletRequestBuilder): ResultActions =
 			mvc.perform(request.header("Authorization", "Bearer ${token(subject)}"))
@@ -273,12 +276,12 @@ class FoodApiTest {
 		gone.add("Milk")
 		stays.add("Milk")
 		gone.json(post("/kitchen/recipes"), """{"name":"Toast","ingredients":[{"name":"Bread"}]}""")
-		db.sql("INSERT INTO shopping.price (identity_id, name_key, amount, source, at) VALUES (?, 'milk', 1, 'MINE', now())").param(gone.identityId).update()
+		db.sql("INSERT INTO shopping.price (household_id, name_key, amount, source, at) VALUES (?, 'milk', 1, 'MINE', now())").param(gone.identityId).update()
 
 		event("identity", "identity.deleted.v1", gone.identityId, "{}")
-		await { db.sql("SELECT count(*) FROM shopping.product WHERE identity_id = ?").param(gone.identityId).query(Int::class.java).single() == 0 }
+		await { db.sql("SELECT count(*) FROM shopping.product WHERE household_id = ?").param(gone.identityId).query(Int::class.java).single() == 0 }
 		assertEquals(0, JsonPath.read<List<Any>>(gone.kitchen(), "$.recipes").size)
-		assertEquals(0, db.sql("SELECT count(*) FROM shopping.price WHERE identity_id = ?").param(gone.identityId).query(Int::class.java).single())
+		assertEquals(0, db.sql("SELECT count(*) FROM shopping.price WHERE household_id = ?").param(gone.identityId).query(Int::class.java).single())
 		assertEquals(1, JsonPath.read<List<Any>>(stays.shopping(), "$.list").size)
 	}
 
@@ -318,5 +321,68 @@ class FoodApiTest {
 		event("finance", "receipt.confirmed.v1", p.identityId, """{"purchasedAt":"${now.minusSeconds(86400)}","currency":"EUR","lines":[{"productKey":"яйца","amount":9.99}]}""")
 		Thread.sleep(500)
 		p.call(get("/shopping")).andExpect(jsonPath("$.known[0].price.amount").value(3.10))
+	}
+
+	@Test
+	fun `a household shares one list, merges on join, tells every member, and leaving keeps the list with the others`() {
+		val anna = Person()
+		val ben = Person()
+		val milk = anna.add("Milk")
+		ben.add("milk", "2 l")
+		ben.add("Bread")
+		ben.json(post("/kitchen/recipes"), """{"name":"Toast","ingredients":[{"name":"Bread"}]}""")
+
+		// The same answer for an address nobody has; the invitee sees it after sign-in, nobody else can use it.
+		anna.json(post("/household/invites"), """{"email":"nobody@example.com"}""").andExpect(status().isAccepted)
+		anna.json(post("/household/invites"), """{"email":"${ben.email.uppercase()}"}""").andExpect(status().isAccepted)
+		anna.json(post("/household/invites"), """{"email":"not an address"}""").andExpect(status().isBadRequest)
+		val invite = JsonPath.read<String>(ben.call(get("/household")).andReturn().response.contentAsString, "$.invitations[0].id")
+		Person().call(post("/household/invites/$invite/accept")).andExpect(status().isNotFound)
+		ben.call(post("/household/invites/$invite/accept")).andExpect(status().isNoContent)
+
+		// One list: the two "milk" became one (Ben's note kept), Bread came along, and so did Ben's recipe.
+		val list = anna.shopping()
+		assertEquals(listOf("Bread", "Milk"), JsonPath.read<List<String>>(list, "$.list[*].name"))
+		assertEquals("2 l", JsonPath.read<List<String>>(list, "$.list[?(@.name == 'Milk')].note").single())
+		assertEquals("P-${ben.subject.take(4)}", JsonPath.read<List<String>>(list, "$.list[?(@.name == 'Bread')].addedBy").single())
+		assertEquals(list, ben.shopping())
+		assertEquals(1, JsonPath.read<List<Any>>(anna.kitchen(), "$.recipes").size)
+		assertEquals(2, JsonPath.read<List<Any>>(anna.call(get("/household")).andReturn().response.contentAsString, "$.members").size)
+
+		// Due by the household's rhythm: both are told; Ben buys, Anna's card is taken away (same key, no text).
+		anna.call(post("/shopping/items/$milk/remove"))
+		anna.boughtDaysAgo(milk, 21, 14, 7)
+		while (rabbit.receive(TestcontainersConfiguration.SEEN) != null) Unit
+		nudges.morning()
+		val told = generateSequence { rabbit.receive(TestcontainersConfiguration.SEEN, 2000)?.let { String(it.body) } }
+			.filter { "nudge.ready" in it }.map { JsonPath.read<String>(it, "$.data.recipient") }.toSet()
+		assertTrue(told.containsAll(setOf(anna.identityId.toString(), ben.identityId.toString())))
+		ben.call(post("/shopping/items/$milk/bought")).andExpect(status().isNoContent)
+		val after = generateSequence { rabbit.receive(TestcontainersConfiguration.SEEN, 2000)?.let { String(it.body) } }.toList()
+		assertTrue(after.any { "purchase.recorded" in it && JsonPath.read<String>(it, "$.identityId") == ben.identityId.toString() })
+		val withdrawn = after.single { "nudge.ready" in it && anna.identityId.toString() in JsonPath.read<String>(it, "$.data.recipient") }
+		assertEquals(null, JsonPath.read<String?>(withdrawn, "$.data.text"))
+		assertEquals(JsonPath.read<String>(withdrawn, "$.data.key"), "shopping-due:" + java.time.LocalDate.now(java.time.ZoneId.of("Europe/Sofia")))
+
+		// Ben leaves: the list stays with Anna; Ben starts empty. An expired invitation cannot be accepted.
+		ben.call(post("/household/leave")).andExpect(status().isNoContent)
+		assertEquals(0, JsonPath.read<List<Any>>(ben.shopping(), "$.list").size)
+		assertEquals(1, JsonPath.read<List<Any>>(anna.shopping(), "$.list").size)
+		anna.call(post("/household/leave")).andExpect(status().isBadRequest)
+		anna.json(post("/household/invites"), """{"email":"${ben.email}"}""").andExpect(status().isAccepted)
+		db.sql("UPDATE household.invite SET expires_at = now() - interval '1 minute' WHERE email = ?").param(ben.email).update()
+		assertEquals(0, JsonPath.read<List<Any>>(ben.call(get("/household")).andReturn().response.contentAsString, "$.invitations").size)
+	}
+
+	@Test
+	fun `an event continues the trace of the request that caused it`() {
+		val p = Person()
+		val eggs = p.add("Eggs")
+		while (rabbit.receive(TestcontainersConfiguration.SEEN) != null) Unit
+		val traceId = "4bf92f3577b34da6a3ce929d0e0e4736"
+		p.call(post("/shopping/items/$eggs/bought").header("traceparent", "00-$traceId-00f067aa0ba902b7-01")).andExpect(status().isNoContent)
+		val sent = await { rabbit.receive(TestcontainersConfiguration.SEEN)?.takeIf { p.identityId.toString() in String(it.body) } }
+		val header = sent.messageProperties.headers["traceparent"] as String
+		assertTrue(header.startsWith("00-$traceId-"), header)
 	}
 }

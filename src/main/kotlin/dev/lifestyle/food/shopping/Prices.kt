@@ -20,13 +20,13 @@ class Prices(private val db: JdbcClient) {
 	/** A category the name could belong to, shown by a typical product of it ("ЯЙЦА М 10БР · 3.20"). */
 	data class Option(val category: Int, val sample: String, val median: BigDecimal)
 
-	fun own(identityId: UUID): Map<String, Price> = db.sql("SELECT name_key, amount, currency, source FROM shopping.price WHERE identity_id = ?")
-		.param(identityId)
+	fun own(householdId: UUID): Map<String, Price> = db.sql("SELECT name_key, amount, currency, source FROM shopping.price WHERE household_id = ?")
+		.param(householdId)
 		.query { rs, _ -> rs.getString(1) to Price(rs.getBigDecimal(2), rs.getString(3), Source.valueOf(rs.getString(4))) }
 		.list().toMap()
 
-	fun estimate(identityId: UUID, nameKey: String, name: String, category: Int?): Price? =
-		own(identityId)[nameKey] ?: generic(name, category)
+	fun estimate(householdId: UUID, nameKey: String, name: String, category: Int?): Price? =
+		own(householdId)[nameKey] ?: generic(name, category)
 
 	fun generic(name: String, category: Int?): Price? {
 		val chosen = category ?: options(name).firstOrNull()?.category ?: return null
@@ -69,22 +69,22 @@ class Prices(private val db: JdbcClient) {
 		)
 	}
 
-	fun setOwn(identityId: UUID, nameKey: String, amount: BigDecimal, source: Source, at: Instant) {
+	fun setOwn(householdId: UUID, nameKey: String, amount: BigDecimal, source: Source, at: Instant) {
 		// A receipt from before the last price does not overwrite it (events can arrive late or twice).
 		db.sql(
 			"""
-			INSERT INTO shopping.price (identity_id, name_key, amount, currency, source, at) VALUES (?, ?, ?, 'EUR', ?, ?)
-			ON CONFLICT (identity_id, name_key) DO UPDATE SET amount = EXCLUDED.amount, source = EXCLUDED.source, at = EXCLUDED.at
+			INSERT INTO shopping.price (household_id, name_key, amount, currency, source, at) VALUES (?, ?, ?, 'EUR', ?, ?)
+			ON CONFLICT (household_id, name_key) DO UPDATE SET amount = EXCLUDED.amount, source = EXCLUDED.source, at = EXCLUDED.at
 			WHERE shopping.price.at <= EXCLUDED.at
 			""",
-		).params(identityId, nameKey, amount, source.name, java.sql.Timestamp.from(at)).update()
+		).params(householdId, nameKey, amount, source.name, java.sql.Timestamp.from(at)).update()
 	}
 
-	fun clearOwn(identityId: UUID, nameKey: String) {
-		db.sql("DELETE FROM shopping.price WHERE identity_id = ? AND name_key = ?").params(identityId, nameKey).update()
+	fun clearOwn(householdId: UUID, nameKey: String) {
+		db.sql("DELETE FROM shopping.price WHERE household_id = ? AND name_key = ?").params(householdId, nameKey).update()
 	}
 
-	fun deleteAll(identityId: UUID) {
-		db.sql("DELETE FROM shopping.price WHERE identity_id = ?").param(identityId).update()
+	fun deleteAll(householdId: UUID) {
+		db.sql("DELETE FROM shopping.price WHERE household_id = ?").param(householdId).update()
 	}
 }

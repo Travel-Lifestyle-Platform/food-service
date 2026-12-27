@@ -22,48 +22,51 @@ class Kitchen(private val recipes: Recipes, private val shopping: Shopping, priv
 
 	private data class Known(val shelf: Shelf?, val onList: Boolean)
 
-	fun page(identityId: UUID): Page {
-		val known = known(identityId)
-		val dishes = recipes.all(identityId).map { dish(it, known) }
+	fun page(householdId: UUID): Page {
+		val known = known(householdId)
+		val dishes = recipes.all(householdId).map { dish(it, known) }
 		return Page(known.values.mapNotNull { it.shelf }.sortedWith(compareBy({ it.level }, { it.name.lowercase() })), dishes)
 	}
 
-	fun create(identityId: UUID, name: String, ingredients: List<Recipes.Ingredient>): UUID {
+	fun create(householdId: UUID, name: String, ingredients: List<Recipes.Ingredient>): UUID {
 		validate(name, ingredients)
-		return recipes.create(identityId, name, ingredients)
+		return recipes.create(householdId, name, ingredients)
 	}
 
-	fun replace(identityId: UUID, recipeId: UUID, name: String, ingredients: List<Recipes.Ingredient>) {
+	fun replace(householdId: UUID, recipeId: UUID, name: String, ingredients: List<Recipes.Ingredient>) {
 		validate(name, ingredients)
-		recipes.replace(identityId, recipeId, name, ingredients)
+		recipes.replace(householdId, recipeId, name, ingredients)
 	}
 
-	fun delete(identityId: UUID, recipeId: UUID) = recipes.delete(identityId, recipeId)
+	fun delete(householdId: UUID, recipeId: UUID) = recipes.delete(householdId, recipeId)
 
 	/** Puts what is missing and not yet listed on the shopping list; returns how many were added. */
-	fun shop(identityId: UUID, recipeId: UUID): Int {
-		val missing = dish(recipes.one(identityId, recipeId), known(identityId)).ingredients
+	fun shop(householdId: UUID, addedBy: UUID, recipeId: UUID): Int {
+		val missing = dish(recipes.one(householdId, recipeId), known(householdId)).ingredients
 			.filter { !it.have && !it.onList }.distinctBy { it.name.lowercase() }.map { it.name }
-		shopping.addToList(identityId, missing, forRecipe = true)
+		shopping.addToList(householdId, addedBy, missing, forRecipe = true)
 		return missing.size
 	}
 
 	/** Human 2026-12-24: cooking takes each ingredient one level down in the fridge. */
-	fun cooked(identityId: UUID, recipeId: UUID) {
-		recipes.used(identityId, recipes.one(identityId, recipeId).ingredients.map { nameKey(it.name) }.toSet())
+	fun cooked(householdId: UUID, recipeId: UUID) {
+		recipes.used(householdId, recipes.one(householdId, recipeId).ingredients.map { nameKey(it.name) }.toSet())
 	}
 
-	fun deleteAll(identityId: UUID) = recipes.deleteAll(identityId)
+	fun deleteAll(householdId: UUID) = recipes.deleteAll(householdId)
+
+	/** Household `from` joins `into` (ADR-025): recipes and "cooked" marks come along. */
+	fun merge(from: UUID, into: UUID) = recipes.merge(from, into)
 
 	private fun dish(recipe: Recipes.Recipe, known: Map<String, Known>) = Dish(recipe.id, recipe.name, recipe.ingredients.map {
 		val k = known[nameKey(it.name)]
 		Needed(it.name, it.amount, k?.shelf != null && k.shelf.level != Fridge.Level.OUT, k?.onList ?: false)
 	})
 
-	private fun known(identityId: UUID): Map<String, Known> {
+	private fun known(householdId: UUID): Map<String, Known> {
 		val today = LocalDate.now(clock)
-		val used = recipes.usedAt(identityId)
-		return shopping.stock(identityId).associate { s ->
+		val used = recipes.usedAt(householdId)
+		return shopping.stock(householdId).associate { s ->
 			val since = s.lastBoughtAt?.let { ChronoUnit.DAYS.between(LocalDate.ofInstant(it, clock.zone), today).toInt() }
 			val timesUsed = used[s.nameKey].orEmpty().count { s.lastBoughtAt != null && it.isAfter(s.lastBoughtAt) }
 			val level = Fridge.level(s.rhythmDays, since, s.lastBoughtForRecipe, timesUsed)
